@@ -6,9 +6,13 @@ import { encodePng, cropRegion, downscaleBox, looksBlank } from '../lib/png.js';
 import { encodeText, parseCombo } from '../lib/keys.js';
 import { comboToSendkey, textToSendkeys } from '../lib/hmp.js';
 import { planTyping } from '../lib/keys.js';
+import { hasNonAscii } from '../lib/guest.js';
 import { VmError } from '../lib/session.js';
+import { typeUnicodeViaGuest } from './guest.js';
 
 const BUTTONS = ['left', 'middle', 'right'];
+/** Delay before observation: the full frame already waits for painting; 500 ms was excessive. */
+const DEFAULT_SETTLE_MS = 150;
 
 /** A description of one frame for the agent. */
 function describeShot(meta) {
@@ -26,53 +30,70 @@ function describeShot(meta) {
 /**
  * Build the image: the full frame, a region crop, downscaling, PNG and attachment.
  */
-async function capture(controller, attachments, params) {
-  return controller.withConsole(params.vmid, async (client) => {
+export async function capture(controller, attachments, params) {
+  const captured = await controller.withConsole(params.vmid, async (client) => {
     const grab = async () => {
-      client.requestUpdate({ incremental: false });
+      const update = { incremental: false };
+      if (params.region) {
+        // Clip the request with the same rules as the final crop: a small region
+        // must not pull a full Raw frame over ssh just to be cropped afterwards.
+        update.x = Math.max(0, Math.min(client.width - 1, Math.floor(params.region.x)));
+        update.y = Math.max(0, Math.min(client.height - 1, Math.floor(params.region.y)));
+        update.width = Math.max(1, Math.min(client.width - update.x, Math.floor(params.region.width)));
+        update.height = Math.max(1, Math.min(client.height - update.y, Math.floor(params.region.height)));
+      }
+      client.requestUpdate(update);
       // Exactly `waitForFrame`: on QXL/SPICE guests (hardware cursor) a "cursor
       // only" update arrives first, and a single `waitForUpdate` returned an
       // empty white frame (reproduced on VM 115 2026-10-23).
       await client.waitForFrame({ timeoutMs: params.timeoutMs });
       return client.snapshot({ drawCursor: params.drawCursor !== false });
     };
-    if (params.wake !== false) await client.wake({ settleMs: 400 });
     let frame = await grab();
-    // A waking guest does not repaint the screen instantly: if the frame is still
-    // uniform, give it time and request the frame a second time.
+    // Do not touch the keyboard and pointer on an active screen: wake is needed
+    // only after a genuinely blank frame. Previously every frame paid 400 ms.
+    // A waking guest does not repaint instantly, so request a full frame again.
     if (looksBlank(frame) && params.wake !== false) {
       await sleep(1200);
       await client.wake({ settleMs: 600 });
       await sleep(600);
       frame = await grab();
     }
-    const full = { width: frame.width, height: frame.height };
-    let region = null;
-    if (params.region) {
-      const cropped = cropRegion(frame, params.region);
-      region = { x: cropped.x, y: cropped.y, width: cropped.width, height: cropped.height };
-      frame = { width: cropped.width, height: cropped.height, data: cropped.data };
-    }
-    const blank = looksBlank(frame);
-    const factor = Math.max(1, Math.round(1 / (params.scale ?? 1)));
-    const scaled = factor > 1 ? downscaleBox(frame, factor) : { ...frame, scale: 1 };
-    const png = encodePng(scaled);
-    const ref = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `vm-${params.vmid}-console.png` });
     return {
-      vmid: params.vmid,
-      width: full.width,
-      height: full.height,
-      captureWidth: scaled.width,
-      captureHeight: scaled.height,
-      scale: factor > 1 ? 1 / factor : 1,
-      ...(region ? { region } : {}),
+      frame,
       pointer: { x: client.pointer.x, y: client.pointer.y },
       cursorDrawn: Boolean(client.cursor) && params.drawCursor !== false,
-      blank,
-      bytes: png.length,
-      attachment: ref,
     };
   });
+  // The snapshot already copied the pixels: crop/scale/PNG and attachment saving
+  // must not hold the RFB queue ahead of the agent's next action or a panel frame.
+  let { frame } = captured;
+  const full = { width: frame.width, height: frame.height };
+  let region = null;
+  if (params.region) {
+    const cropped = cropRegion(frame, params.region);
+    region = { x: cropped.x, y: cropped.y, width: cropped.width, height: cropped.height };
+    frame = { width: cropped.width, height: cropped.height, data: cropped.data };
+  }
+  const blank = looksBlank(frame);
+  const factor = Math.max(1, Math.round(1 / (params.scale ?? 1)));
+  const scaled = factor > 1 ? downscaleBox(frame, factor) : { ...frame, scale: 1 };
+  const png = encodePng(scaled);
+  const ref = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `vm-${params.vmid}-console.png` });
+  return {
+    vmid: params.vmid,
+    width: full.width,
+    height: full.height,
+    captureWidth: scaled.width,
+    captureHeight: scaled.height,
+    scale: factor > 1 ? 1 / factor : 1,
+    ...(region ? { region } : {}),
+    pointer: captured.pointer,
+    cursorDrawn: captured.cursorDrawn,
+    blank,
+    bytes: png.length,
+    attachment: ref,
+  };
 }
 
 /** Image response: a text summary plus the frame itself. */
@@ -213,9 +234,9 @@ const OBSERVE_PARAMS = {
   observe: { type: 'boolean', description: 'Return a frame after the action (default true).' },
   wake: {
     type: 'boolean',
-    description: 'Wake the session before the frame (Shift + pointer jitter); default yes, otherwise a blanked display gives a black frame.',
+    description: 'Wake the session only when the first frame is blanked (Shift + pointer jitter); default yes.',
   },
-  settleMs: { type: 'number', description: 'Pause before the frame, ms (default 500).' },
+  settleMs: { type: 'number', description: 'Additional pause before the frame, ms (default 150; 0 — immediately).' },
   scale: { type: 'number', description: 'Frame downscale when observing: 1 — native, 0.5 — by half.' },
   region: { ...REGION_SCHEMA, description: 'Frame region when observing.' },
 };
@@ -245,6 +266,10 @@ function inputChannel(settings) {
  * @returns {Promise<{channel:string, note:string}>} what was actually applied.
  */
 async function typeTextVia(controller, deps, vmid, text) {
+  if (hasNonAscii(text)) {
+    const outcome = await typeUnicodeViaGuest(controller, deps.settings, vmid, text);
+    return { channel: outcome.channel, note: `Unicode through ${outcome.channel}` };
+  }
   const channel = inputChannel(deps.settings());
   if (channel === 'hmp') {
     const keys = textFor(text, true);
@@ -310,6 +335,10 @@ async function applyAction(client, action, context) {
       return `scroll(${action.x},${action.y},${action.delta ?? -3})`;
     case 'type': {
       const text = action.text ?? '';
+      if (hasNonAscii(text)) {
+        const outcome = await typeUnicodeViaGuest(controller, context.settings, vmid, text, { client });
+        return `type(${JSON.stringify(text)}) — Unicode through ${outcome.channel}`;
+      }
       if (sendkey === 'hmp') {
         const { count } = await controller.sendkeys(vmid, textFor(text, true));
         return `type(${JSON.stringify(text)}) — sendkey, ${count} keys`;
@@ -357,7 +386,7 @@ export function consoleTools(deps) {
     if (!observe) {
       return { value: { vmid, ok: true, actions }, text: `${label} — done on VM ${vmid}` };
     }
-    await sleep(Math.max(0, params.settleMs ?? 500));
+    await sleep(Math.max(0, params.settleMs ?? DEFAULT_SETTLE_MS));
     const meta = await capture(controller, attachments, {
       vmid,
       region: params.region,
@@ -405,7 +434,7 @@ export function consoleTools(deps) {
         drawCursor: { type: 'boolean', description: 'Draw the pointer in the frame (default yes).' },
         wake: {
           type: 'boolean',
-          description: 'Wake the session before the frame (Shift + pointer jitter); default yes, otherwise a blanked display gives a black frame.',
+          description: 'Wake the session only when the first frame is blanked (Shift + pointer jitter); default yes.',
         },
       },
       output: { schema: SHOT_SCHEMA, render: (args, value) => shotOutput(value) },
@@ -516,14 +545,16 @@ export function consoleTools(deps) {
     {
       name: 'console_type',
       description:
-        'Type text in the VM console. Printable ASCII only (letters, digits, punctuation, Enter as \\n): ' +
-        'RFB transmits keysyms, not characters, so Cyrillic cannot be typed this way — use vm_type_text. ' +
+        'Type text in the VM console, including Cyrillic and other Unicode. Printable ASCII (letters, digits, ' +
+        'punctuation, Enter as \\n) goes through RFB keysyms; non-ASCII automatically goes through the guest agent ' +
+        '(Windows: clipboard in the user session + Ctrl+V, Linux: xdotool/wtype), so the keyboard layout does not affect it. ' +
         'Capitals are typed via Caps Lock (otherwise QEMU gets confused about the Shift state), so typing ' +
         'is not instant — about 0.1 s per character. The guest layout behaves as on a real keyboard: ' +
-        'a Russian layout will not type Latin characters, switch it with console_key and `alt+shift`.',
+        'a Russian layout will not type ASCII Latin characters, switch it with console_key and `alt+shift`. ' +
+        'The guest Unicode channel is unavailable on the login screen.',
       parameters: {
         vmid: { type: 'number', required: true, description: 'VM id.' },
-        text: { type: 'string', required: true, description: 'Text to type (printable ASCII).' },
+        text: { type: 'string', required: true, description: 'Text to type (ASCII or any Unicode).' },
         ...OBSERVE_PARAMS,
       },
       output: observeOutput,
@@ -634,7 +665,7 @@ export function consoleTools(deps) {
               button: { type: 'string', description: 'Mouse button.' },
               count: { type: 'number', description: 'Number of clicks.' },
               delta: { type: 'number', description: 'Wheel steps.' },
-              text: { type: 'string', description: 'Text for type (printable ASCII).' },
+              text: { type: 'string', description: 'Text for type (ASCII or Unicode; non-ASCII goes through the guest agent).' },
               combo: { type: 'string', description: 'Key combination for key.' },
               ms: { type: 'number', description: 'Pause for wait.' },
             },
@@ -648,7 +679,7 @@ export function consoleTools(deps) {
         const actions = Array.isArray(args.actions) ? args.actions : [];
         if (actions.length === 0) throw new VmError('empty action list', 'BAD_ACTION');
         const done = [];
-        const context = { vmid: args.vmid, controller, sendkey: inputChannel(deps.settings()) };
+        const context = { vmid: args.vmid, controller, settings: deps.settings, sendkey: inputChannel(deps.settings()) };
         await controller.withConsole(args.vmid, async (client) => {
           for (const action of actions) done.push(await applyAction(client, action, context));
         });

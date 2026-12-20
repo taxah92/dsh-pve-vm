@@ -3,6 +3,37 @@
 All notable changes to this plugin are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [0.2.6] — 2026-12-20
+
+### Fixed
+
+* **Console frames and actions are much faster.** `console_shot` and the observation frame after an
+  action no longer send Shift/pointer wake-up traffic to an active screen: wake-up is used only when
+  the first frame is actually blank, and the default observation pause dropped from 500 ms to 150 ms
+  (and `vm_type_text` uses the same 150 ms). `looksBlank` now checks R/G/B instead of only the red
+  channel. A `region` request is clipped at the RFB level, so a small area does not pull a full Raw
+  frame over ssh. Cropping/scaling/PNG/attachment saving and panel PNG encoding run after the RFB
+  lock is released; a cached `guestOs` result no longer waits behind the `qm` queue. Measured on
+  Windows 11 VM 102: warm `console_shot` 904 → 122 ms, observed move 1427 → 338 ms; on RedOS 8 VM
+  121: 835 → 125 ms and 1399 → 355 ms.
+* **Unicode works in commands, file paths and console typing.** `vm_exec` now accepts non-ASCII in
+  `command` and `argv` on both Windows and Linux through ASCII/base64 launchers (on Windows argv via
+  `System.Diagnostics.ProcessStartInfo`, preserving `cmd /c` token semantics); Linux `vm_file_read` /
+  `vm_file_write` pass Unicode paths as base64 and keep the whole argv ASCII; `console_type` and
+  `console_batch` `type` route Unicode through the guest channel, so models no longer have to switch
+  tools or get `NON_ASCII` errors.
+* **Windows GUI Unicode typing uses the guest clipboard + Ctrl+V.** On VM 102 the old `SendKeys`
+  path reported `TYPED` but did not put text into the active field; the clipboard path is
+  verified character-for-character by reading it back. `console_batch` passes its already captured
+  RFB client to the typing helper, avoiding a nested console lock.
+
+### Added
+
+* `tools/unicode-unit-test.mjs` (11 checks, including real local Linux launchers and Windows quoting
+  round-trip), `tools/console-behavior-test.mjs` (wake-on-demand, RGB blank detection, region and
+  post-processing outside the RFB lock) and `tools/unicode-live-test.mjs` (safe live acceptance with
+  temporary-file cleanup). The existing `guest-test.mjs` now expects Unicode `argv` to succeed.
+
 ## [0.2.5] — 2026-10-23
 
 ### Fixed

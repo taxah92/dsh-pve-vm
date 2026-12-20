@@ -7,18 +7,18 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { encodeText } from '../lib/keys.js';
 import { textToSendkeys } from '../lib/hmp.js';
 import { planTyping } from '../lib/keys.js';
-import { encodePng } from '../lib/png.js';
+import { encodePng, looksBlank } from '../lib/png.js';
 import { VmError } from '../lib/session.js';
 import { decodeGuestBytes } from '../lib/ssh.js';
 import {
   MAX_FILE_BYTES,
-  clipboardHint,
   hasNonAscii,
   parseFileChunk,
   parseWindowsExecEnvelope,
-  powershellArgv,
+  linuxExecArgv,
+  linuxExecCommandArgv,
+  windowsExecArgv,
   windowsExecScriptArgv,
-  windowsTypeScript,
   linuxReadFileArgv,
   linuxWriteFileStdinArgv,
   shellArgv,
@@ -39,6 +39,9 @@ const REPLY_ATTEMPTS = 3;
 
 /** Pause between chunk retries, ms. */
 const RETRY_DELAY_MS = 300;
+/** Additional settle time after typing before capturing a frame, ms. */
+const DEFAULT_TYPE_SETTLE_MS = 150;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const EXEC_SCHEMA = {
   type: 'object',
@@ -85,6 +88,55 @@ function describeExec(value) {
 }
 
 /**
+ * Type Unicode text through the guest agent without console observation.
+ *
+ * Windows uses the clipboard in the user session + Ctrl+V (SendKeys reported
+ * TYPED on some sessions without typing anything); Linux uses `guestTypeCommand`.
+ * @param {object} controller VM controller.
+ * @param {(() => object)|object} settings settings or a settings snapshot function.
+ * @param {number} vmid VM id.
+ * @param {string} text text to type.
+ * @param {{timeoutMs?:number, signal?:AbortSignal, client?:object}} [options] timeout, cancellation and an already captured RFB client.
+ * @returns {Promise<{channel:'clipboard'|'guest',stdout:string}>} selected guest channel and output.
+ */
+export async function typeUnicodeViaGuest(controller, settings, vmid, text, options = {}) {
+  const value = String(text ?? '');
+  if (value.length === 0) throw new VmError('empty text', 'BAD_ARGS');
+  const config = typeof settings === 'function' ? settings() : settings;
+  const family = await controller.guestOs(vmid, { signal: options.signal });
+  if (family === 'windows') {
+    await controller.guestClipboardSet(vmid, value, {
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    });
+    await sleep(300);
+    const paste = async (client) => {
+      client.keyEvent(0xffe3, true);
+      await sleep(60);
+      await client.tap(0x76, { holdMs: 40, gapMs: 60 });
+      client.keyEvent(0xffe3, false);
+    };
+    // console_batch already holds the RFB queue: another withConsole here would
+    // deadlock it. A single vm_type_text/console_type takes the client below.
+    if (options.client) await paste(options.client);
+    else await controller.withConsole(vmid, paste);
+    return { channel: 'clipboard', stdout: 'CLIP_SET + Ctrl+V' };
+  }
+  if (family !== 'linux') throw unsupportedOs(family, 'typing non-ASCII text');
+  const result = await controller.guestExec(vmid, typeTextArgv(config.guestTypeCommand, value), {
+    timeoutMs: options.timeoutMs,
+    signal: options.signal,
+  });
+  if (result.exitcode !== 0) {
+    throw new VmError(
+      `typing through the guest agent did not work (code ${result.exitcode}): ${result.stderr.trim() || result.stdout.trim()}`,
+      'GUEST_TYPE',
+    );
+  }
+  return { channel: 'guest', stdout: result.stdout };
+}
+
+/**
  * Build the guest agent tool definitions.
  * @param {{controller: object, settings: () => object}} deps
  * @returns {object[]} definitions for `ctx.tools.register`.
@@ -98,9 +150,10 @@ export function guestTools(deps) {
       description:
         'Run a command inside the VM through qemu-guest-agent (Windows: cmd/PowerShell, Linux: shell) and return the ' +
         'output and the exit code. This is cheaper and more accurate than clicking on the screen. It runs as root/SYSTEM ' +
-        'and does not see the graphical user session: GUI applications cannot be pressed this way. On Windows a `command` ' +
-        'with non-ASCII travels in a base64 envelope (the agent does not survive Unicode in argv), while an `argv` with ' +
-        'non-ASCII is rejected. cmd/PowerShell output is decoded through the guest code page, so non-Latin text is readable.',
+        'and does not see the graphical user session: GUI applications cannot be pressed this way. Unicode in `command` ' +
+        'and `argv` is supported: non-ASCII automatically travels through an ASCII/base64 launcher while preserving ' +
+        'the original command and arguments. cmd/PowerShell output is decoded through the guest code page, so ' +
+        'non-Latin text is readable.',
       parameters: {
         vmid: { type: 'number', required: true, description: 'VM id.' },
         command: { type: 'string', description: 'Command for the guest shell (if argv is not set).' },
@@ -108,7 +161,7 @@ export function guestTools(deps) {
           type: 'array',
           items: { type: 'string' },
           description:
-            'Ready-made argv without a shell — more reliable for PowerShell and paths with spaces. On Windows only ASCII is allowed.',
+            'Ready-made argv without a shell — more reliable for PowerShell and paths with spaces. Unicode is supported.',
         },
         shell: {
           type: 'string',
@@ -129,22 +182,10 @@ export function guestTools(deps) {
         let family = args.shell ?? 'auto';
         if (family === 'auto') family = await controller.guestOs(args.vmid, { signal: exec?.signal });
 
-        // Windows + non-ASCII: PVE truncates such a QMP payload by a byte per
-        // character (see windowsExecScriptArgv). The shell form is saved by the
-        // base64 envelope, while a ready-made argv has no safe path — we refuse
-        // honestly, with a hint.
-        if (family === 'windows' && (given ? given.some(hasNonAscii) : hasNonAscii(command))) {
-          if (!command) {
-            throw new VmError(
-              'the argv for Windows contains non-ASCII, and PVE corrupts such a payload in QMP: `IO::Multiplex` writes ' +
-                'bytes but trims the buffer by the number of characters, so the `guest-exec` request arrives truncated — ' +
-                'the agent does not answer, PVE tears the QGA channel down, and the agent stays stuck until the service ' +
-                'is restarted (bugs.proxmox.com #6609, #6292; verified 2026-10-17). Pass the same thing through `command` ' +
-                '(the shell): it travels in a base64 envelope and works with Unicode. Or keep only ASCII in the argv ' +
-                '(paths and names — via vm_file_write/vm_file_read, they already travel as base64).',
-              'UNICODE_ARGV_WINDOWS',
-            );
-          }
+        // Windows + non-ASCII: PVE truncates such a QMP payload (see
+        // windowsExecScriptArgv). Both forms use the ASCII envelope; argv takes
+        // precedence over command, as in the regular branch below.
+        const runWindowsEnvelope = async (makeArgv, reportedCommand) => {
           // Request marker: qemu-ga reuses pids, and the output of a previous command can
           // arrive as the answer to a new one (verified live on 2026-10-17: an empty
           // “success” instead of `echo Привет-Мир`). Our own nonce in the reply tells our
@@ -153,7 +194,7 @@ export function guestTools(deps) {
           let problem = null;
           for (let attempt = 1; attempt <= REPLY_ATTEMPTS; attempt += 1) {
             const nonce = randomUUID();
-            const typed = await controller.guestExec(args.vmid, windowsExecScriptArgv(command, nonce), {
+            const typed = await controller.guestExec(args.vmid, makeArgv(nonce), {
               timeoutMs: args.timeoutMs,
               signal: exec?.signal,
             });
@@ -174,19 +215,31 @@ export function guestTools(deps) {
             stdout: decodeGuestBytes(Buffer.from(envelope.stdoutB64 ?? '', 'base64'), envelope.codePage),
             stderr: decodeGuestBytes(Buffer.from(envelope.stderrB64 ?? '', 'base64'), envelope.codePage),
             truncated: envelope.truncated,
-            command: ['cmd.exe', '/c', command],
+            command: reportedCommand,
           };
+        };
+        if (family === 'windows' && given?.some(hasNonAscii)) {
+          return runWindowsEnvelope((nonce) => windowsExecArgv(given, nonce), given);
+        }
+        if (family === 'windows' && !given && hasNonAscii(command)) {
+          return runWindowsEnvelope((nonce) => windowsExecScriptArgv(command, nonce), ['cmd.exe', '/c', command]);
         }
 
-        const argv = given ?? shellArgv(family, command);
-        const result = await controller.guestExec(args.vmid, argv, { timeoutMs: args.timeoutMs, signal: exec?.signal });
+        const reportedArgv = given ?? shellArgv(family, command);
+        const transportArgv =
+          family === 'linux' && reportedArgv.some(hasNonAscii)
+            ? given
+              ? linuxExecArgv(given)
+              : linuxExecCommandArgv(command)
+            : reportedArgv;
+        const result = await controller.guestExec(args.vmid, transportArgv, { timeoutMs: args.timeoutMs, signal: exec?.signal });
         return {
           vmid: Number(args.vmid),
           exitcode: result.exitcode,
           stdout: result.stdout,
           stderr: result.stderr,
           truncated: result.truncated,
-          command: argv,
+          command: reportedArgv,
         };
       },
     },
@@ -376,12 +429,12 @@ export function guestTools(deps) {
       description:
         'Type text into the VM, choosing the channel by content. Printable ASCII goes to the console ' +
         '(keysym, the `inputChannel` channel). Non-ASCII: on Windows — a task running in the user\'s ' +
-        'session (`SendKeys`, Unicode and any layout, a logged-in session is required), on Linux — the ' +
+        'session (clipboard + Ctrl+V, Unicode and any layout, a logged-in session is required), on Linux — the ' +
         'guest agent (xdotool/wtype). On the Windows login screen this tool cannot help: use console_type with ASCII.',
       parameters: {
         vmid: { type: 'number', required: true, description: 'VM id.' },
         text: { type: 'string', required: true, description: 'Text to type.' },
-        settleMs: { type: 'number', description: 'Pause after typing, ms.' },
+        settleMs: { type: 'number', description: 'Additional pause after typing, ms (default 150; 0 means immediately).' },
         observe: { type: 'boolean', description: 'Return a frame after typing (default yes).' },
       },
       output: {
@@ -390,7 +443,7 @@ export function guestTools(deps) {
           additionalProperties: false,
           properties: {
             vmid: { type: 'number', required: true },
-            channel: { type: 'string', required: true, description: 'console, sendkey, session or guest.' },
+            channel: { type: 'string', required: true, description: 'console, sendkey, clipboard or guest.' },
             text: { type: 'string', required: true, description: 'The text that was typed.' },
             stdout: { type: 'string', description: 'Output of the typing command in the Linux guest.' },
             attachment: { type: 'json', description: 'Frame after typing, if requested.' },
@@ -400,11 +453,11 @@ export function guestTools(deps) {
           const channel =
             value.channel === 'guest'
               ? 'the guest agent'
+              : value.channel === 'clipboard'
+                ? 'the guest clipboard + Ctrl+V'
               : value.channel === 'sendkey'
                 ? 'QEMU sendkey (node monitor)'
-                : value.channel === 'session'
-                  ? 'a task running in the user\'s session (SendKeys)'
-                  : 'the console (RFB keysym)';
+                : 'the console (RFB keysym)';
           const head = `VM ${value.vmid}: text typed through ${channel}`;
           const tail = value.stdout ? `\n${value.stdout.trim()}` : '';
           const blocks = [{ type: 'text', text: `${head}${tail}` }];
@@ -435,59 +488,19 @@ export function guestTools(deps) {
           }
           const value = { vmid: Number(args.vmid), channel: channel === 'hmp' ? 'sendkey' : 'console', text };
           if (args.observe !== false) {
-            await new Promise((resolve) => setTimeout(resolve, Math.max(0, args.settleMs ?? 500)));
+            await sleep(Math.max(0, args.settleMs ?? DEFAULT_TYPE_SETTLE_MS));
             value.attachment = await shotAttachment(controller, deps.attachments, args.vmid);
           }
           return value;
         }
 
-        const family = await controller.guestOs(args.vmid, { signal: exec?.signal });
-        if (family === 'windows') {
-          // Windows: the text is typed by a task running in the user's session (SendKeys) —
-          // this way the layout, the modifiers and Unicode are all handled for us.
-          const budgetSec = Math.max(10, Math.min(120, Math.round((args.timeoutMs ?? 60000) / 1000) - 10));
-          const typed = await controller.guestExec(args.vmid, powershellArgv(windowsTypeScript(text, { timeoutSec: budgetSec })), {
-            timeoutMs: args.timeoutMs,
-            signal: exec?.signal,
-          });
-          const output = `${typed.stdout}`.trim();
-          if (output.includes('NO_SESSION')) {
-            throw new VmError(
-              'Windows has no logged-in session: this path types inside the user\'s session (SendKeys), ' +
-                'and it is unavailable on the login screen. To log in, use console_type with an ASCII ' +
-                'password and console_key (for example, `alt+shift` to switch the layout). ' +
-                clipboardHint(args.vmid),
-              'NO_SESSION',
-            );
-          }
-          if (typed.exitcode !== 0 || !output.includes('TYPED')) {
-            throw new VmError(
-              `typing in the user\'s session did not work (code ${typed.exitcode}): ${output || typed.stderr.trim() || 'no output'}`,
-              'SESSION_TYPE',
-            );
-          }
-          const value = { vmid: Number(args.vmid), channel: 'session', text, stdout: output };
-          if (args.observe !== false) {
-            await new Promise((resolve) => setTimeout(resolve, Math.max(0, args.settleMs ?? 500)));
-            value.attachment = await shotAttachment(controller, deps.attachments, args.vmid);
-          }
-          return value;
-        }
-        if (family !== 'linux') throw unsupportedOs(family, 'typing non-ASCII text');
-        const settings = deps.settings();
-        const result = await controller.guestExec(args.vmid, typeTextArgv(settings.guestTypeCommand, text), {
+        const typed = await typeUnicodeViaGuest(controller, deps.settings, args.vmid, text, {
           timeoutMs: args.timeoutMs,
           signal: exec?.signal,
         });
-        if (result.exitcode !== 0) {
-          throw new VmError(
-            `typing through the guest agent did not work (code ${result.exitcode}): ${result.stderr.trim() || result.stdout.trim()}`,
-            'GUEST_TYPE',
-          );
-        }
-        const value = { vmid: Number(args.vmid), channel: 'guest', text, stdout: result.stdout };
+        const value = { vmid: Number(args.vmid), channel: typed.channel, text, stdout: typed.stdout };
         if (args.observe !== false) {
-          await new Promise((resolve) => setTimeout(resolve, Math.max(0, args.settleMs ?? 500)));
+          await sleep(Math.max(0, args.settleMs ?? DEFAULT_TYPE_SETTLE_MS));
           value.attachment = await shotAttachment(controller, deps.attachments, args.vmid);
         }
         return value;
@@ -549,13 +562,20 @@ function looksTextual(data) {
 
 /** Capture a frame for `vm_type_text` (without importing the console tools). */
 async function shotAttachment(controller, attachments, vmid) {
-  return controller.withConsole(vmid, async (client) => {
-    await client.wake();
-    client.requestUpdate({ incremental: false });
-    await client.waitForUpdate({});
-    const frame = client.snapshot();
-    const png = encodePng(frame);
-    const ref = await attachments.saveImage({ data: png, mediaType: 'image/png', name: `vm-${vmid}-console.png` });
-    return ref;
+  const { frame } = await controller.withConsole(vmid, async (client) => {
+    const grab = async () => {
+      client.requestUpdate({ incremental: false });
+      await client.waitForFrame({});
+      return client.snapshot();
+    };
+    let frame = await grab();
+    if (looksBlank(frame)) {
+      await client.wake({ settleMs: 600 });
+      await sleep(600);
+      frame = await grab();
+    }
+    return { frame };
   });
+  const png = encodePng(frame);
+  return attachments.saveImage({ data: png, mediaType: 'image/png', name: `vm-${vmid}-console.png` });
 }

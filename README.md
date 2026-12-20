@@ -24,8 +24,8 @@ agent ──► plugin ──► ssh ──► node: qm vncproxy ──► unix 
 * **Reliable input** — uppercase goes through Caps Lock (`qm monitor` → HMP `sendkey`), shifted
   symbols through RFB keysyms with a settle delay. This is what makes typing a password on the
   Windows login screen work instead of producing `xxXX` → `xxxX`.
-* **Unicode text** — a Windows guest gets a scheduled task in the logged-in user's session
-  (`SendKeys`), a Linux guest gets `xdotool`/`wtype` through the guest agent. Layout and
+* **Unicode text** — a Windows guest gets the text through its clipboard in the logged-in user
+  session + Ctrl+V, a Linux guest gets `xdotool`/`wtype` through the guest agent. Layout and
   modifiers stop mattering.
 * **Clipboard** — `console_paste` puts UTF-8 text into the guest clipboard and presses Ctrl+V;
   `console_clipboard` reads the guest clipboard back, so text can leave the VM without OCR. The guest
@@ -128,7 +128,7 @@ layer, and the same values can be edited there by hand:
 | `console_click` | `vmid`, `x`, `y`, `button?`, `count?`, `observe?`, … | Click (2 = double click); returns a frame by default. |
 | `console_drag` | `vmid`, `fromX`, `fromY`, `toX`, `toY`, `button?`, … | Drag — move a window, select a region. |
 | `console_scroll` | `vmid`, `x`, `y`, `delta`, … | Wheel: positive scrolls up, negative down. |
-| `console_type` | `vmid`, `text`, … | Printable ASCII only, `\n` presses Enter. Capitals go through Caps Lock, so expect ≈0.1 s per character. |
+| `console_type` | `vmid`, `text`, … | ASCII and Unicode text; `\n` presses Enter. ASCII capitals go through Caps Lock (≈0.1 s per character); non-ASCII automatically goes through the guest agent (Windows: clipboard + Ctrl+V, Linux: `xdotool`/`wtype`). |
 | `console_key` | `vmid`, `combo`, … | `enter`, `esc`, `tab`, `ctrl+alt+del`, `win+r`, `alt+f4`, `ctrl+shift+esc`, `f5`, and modifier-only combinations such as `alt+shift` (layout switch). |
 | `console_paste` | `vmid`, `text`, `submit?`, … | Put any Unicode text into the guest clipboard and press Ctrl+V. Uses the guest agent (needs a logged-in session); falls back to the VNC clipboard when the VM has `clipboard=vnc`. |
 | `console_batch` | `vmid`, `actions[]`, `observe?`, … | A chain of actions (`move`, `click`, `drag`, `scroll`, `type`, `key`, `wait`) and one frame at the end. |
@@ -136,16 +136,18 @@ layer, and the same values can be edited there by hand:
 | `console_release` | `vmid` | Close the console session (emergency brake: releases the ssh child and the QEMU connection). |
 
 Every action tool accepts a common tail: `observe` (return a frame after the action, default true),
-`wake` (Shift + pointer jitter to wake a blanked display), `settleMs`, `scale`, `region`.
+`wake` (automatically send Shift + pointer jitter only when the first frame is blank), `settleMs`
+(default 150 ms), `scale`, `region`. A `region` request is sent to QEMU as that region, so it does
+not transfer the full Raw frame over ssh.
 
 ### Guest agent
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `vm_exec` | `vmid`, `command` \| `argv`, `shell?`, `timeoutMs?` | Run a command in the guest (`cmd`/PowerShell on Windows, shell on Linux). Runs as root/SYSTEM and does not see the user's graphical session. A `command` with non-ASCII travels as a base64 envelope; `argv` must be ASCII. A command that outlives `timeoutMs` keeps running and is reported as `STILL_RUNNING` with its pid. |
+| `vm_exec` | `vmid`, `command` \| `argv`, `shell?`, `timeoutMs?` | Run a command in the guest (`cmd`/PowerShell on Windows, shell on Linux). Runs as root/SYSTEM and does not see the user's graphical session. `command` and `argv` both accept Unicode: non-ASCII travels through an ASCII/base64 launcher on either OS. A command that outlives `timeoutMs` keeps running and is reported as `STILL_RUNNING` with its pid. |
 | `vm_file_read` | `vmid`, `path`, `maxBytes?`, `encoding?` | Read a file (text, or base64 for binary) through the agent, in 256 KiB chunks. |
 | `vm_file_write` | `vmid`, `path`, `data` \| `dataBase64` | Write a file (up to 1 MiB per call, sent over stdin); parent directories are created. |
-| `vm_type_text` | `vmid`, `text`, `settleMs?`, `observe?` | Type text through the best available channel: ASCII → console, non-ASCII → the user session on Windows / `xdotool`–`wtype` on Linux. |
+| `vm_type_text` | `vmid`, `text`, `settleMs?`, `observe?` | Type text through the best available channel: ASCII → console, non-ASCII → clipboard + Ctrl+V in the Windows user session / `xdotool`–`wtype` on Linux. |
 | `vm_status` | `vmid?` | Is the VM allowed, does the agent answer, which OS, are there open console sessions. |
 
 ## Watch the VM screen live
@@ -166,11 +168,10 @@ sidebar guide, or let `viewAutoOpen` reveal it the moment the agent touches a co
   loopback (`localhost`, `127.0.0.0/8`, `[::1]`), a present `Origin` matches `Host`, and
   `sec-fetch-site: cross-site` is refused. If you bind the harness to your LAN, the panel stays dark
   by design — the same fence the harness applies to `/api`.
-* **The fence is loopback, not the harness token.** These routes live outside `/api`, so the
-  harness URL token does not cover them (the browser-skill overview works the same way). Any
-  process on the same machine can therefore pull frames or call `/release`; that is the accepted
-  price of loading frames without a token on a single-user box. Serve VMs you would not mind a
-  local user seeing, and harden with a harness-issued token if that is not acceptable.
+* **Fence and harness auth.** These routes live outside `/api` and apply the loopback/Origin fence
+  themselves. On DSH `0.3.0-rc.4` the harness auth session also covers them: a request without the
+  panel cookie gets `401`, and a loopback request with the cookie gets the frame. On older DSH
+  versions they relied on the loopback fence alone; keep the harness on loopback.
 * The console session stays open while the panel streams (the idle reaper does not take it); the
   panel's “disconnect console” button closes it immediately. Streaming pauses by itself when the tab
   is hidden.
@@ -187,11 +188,12 @@ sidebar guide, or let `viewAutoOpen` reveal it the moment the agent touches a co
   for uppercase, RFB keysyms for the rest. `hmp` sends everything through `qm monitor sendkey`
   (faster, but QEMU occasionally loses modifiers below ~80 ms), `vnc` uses RFB only (uppercase is
   unreliable — QEMU emulates Shift itself and our own Shift events desynchronize it).
-* **Unicode.** Windows: the plugin drops a payload file and a PowerShell typer into the guest and
-  registers a scheduled task with `-LogonType Interactive`, so the text is typed *inside the user's
-  session* via `SendKeys` — layout and modifiers stop mattering, and the VM is not restarted. Linux:
-  `xdotool type` (X11) or `wtype` (Wayland) inside the active session; both paths run through the
-  guest agent in a single call.
+* **Unicode.** Windows: the plugin puts the text into the guest clipboard through a scheduled task
+  with `-LogonType Interactive` and presses Ctrl+V over RFB, so the text lands *inside the user's
+  session* regardless of layout and modifiers. Linux: `xdotool type` (X11) or `wtype` (Wayland)
+  inside the active session; both paths run through the guest agent. `vm_exec` uses the same idea
+  for commands: non-ASCII `command`/`argv` is decoded from base64 inside the guest, so the QMP
+  request itself stays ASCII.
 * **Guest channel.** All `qm` calls for one VM (guest exec, status, OS info, sendkey through the
   monitor) are serialised with a 250 ms gap: QEMU
   serves a single QMP client at a time and PVE's QMP timeout is 5 s, so back-to-back calls can steal
@@ -216,7 +218,8 @@ sidebar guide, or let `viewAutoOpen` reveal it the moment the agent touches a co
   stop/start (device arguments are fixed at start-up), plus a SPICE agent in the guest. It is used as
   a fallback when the guest-agent channel is unavailable.
 * **Frames.** RFB Raw/CopyRect rectangles are composited into RGBA (QEMU leaves alpha at zero),
-  optionally cropped and downscaled, then encoded to PNG with `node:zlib`.
+  optionally cropped and downscaled, then encoded to PNG with `node:zlib`. Wake-up runs only when
+  the first frame is blank, and scaling/PNG/attachment work happens after the RFB queue is released.
 
 ## Troubleshooting
 
@@ -224,13 +227,13 @@ sidebar guide, or let `viewAutoOpen` reveal it the moment the agent touches a co
 |---|---|
 | `CONSOLE_FAILED` right after connecting, node reports nothing useful | The node's `sshd` does not accept `LC_*`, so `qm` never received the VNC password. Add `AcceptEnv LC_*` to `sshd_config` and reload sshd. |
 | `Host key verification failed` | The node's key is not in `known_hosts` and the plugin runs in batch mode. Run `ssh <node>` once, or set `sshExtraOptions: ["StrictHostKeyChecking=accept-new"]`. |
-| A frame comes back almost uniform (`blank: true`) | The guest blanked its display or is locked. The tools already send Shift + pointer jitter to wake it; a locked session needs a password (`console_type` + `console_key`). |
+| A frame comes back almost uniform (`blank: true`) | The guest blanked its display or is locked. The tools send Shift + pointer jitter when the first frame is blank; a locked session needs a password (`console_type` + `console_key`). |
 | `unable to connect to VM qmp socket — timeout after 51 retries` | Something else holds the VM's single QMP socket (a hung `qm monitor`/QMP client). Find and kill that client on the node; do not restart the VM. |
 | Uppercase letters turn into garbage | You are on `inputChannel: vnc`, where QEMU's own Shift emulation fights our Shift events. Use `auto`. |
 | Latin characters are not typed at all on a login screen | The guest layout is not Latin: `console_key` with `alt+shift`, then type. |
 | `vm_*` tools report that the agent is not running | `qemu-guest-agent` is missing or wedged (`Restart-Service qemu-ga` on Windows, `systemctl restart qemu-guest-agent` on Linux). Console tools keep working. |
 | `vm_exec` answers `STILL_RUNNING` | The command outlived `timeoutMs` and **is still running** in the guest. Give long commands a larger `timeoutMs`; the reported pid lets you poll for the result. |
-| `UNICODE_ARGV_WINDOWS` | `argv` contained non-ASCII. Pass the text as `command` instead — that path travels as a base64 envelope. |
+| `NON_ASCII_ARGV` | Internal guard for a raw guest argv with non-ASCII. `vm_exec` now wraps Unicode automatically; seeing this from a tool call is a bug to report. |
 | `STALE_REPLY` | The guest agent answered with a foreign reply (a reused pid) three times in a row. Call the tool again; if it keeps happening, restart the agent (`Restart-Service QEMU-GA`). |
 | `agent is not running` on a guest whose agent is installed | The QGA channel blinked — PVE's 5 s QMP timeout on a busy guest. The plugin retries once by itself; if it keeps happening, the agent is really wedged (see the row above). |
 | Console dies after ~15 minutes of idling | That is the `qm vncproxy` bridge timeout. Any tool call reopens the session automatically. |
